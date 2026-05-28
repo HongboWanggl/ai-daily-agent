@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 日志 & 敏感信息
+logs/
+*.log
+
+# 生成输出（每天的 txt 会被重新生成）
+公众号文案/
+口播文案/
+
+# 环境变量
+.env
+.env.local
+
+# OS
+Thumbs.db
+.DS_Store
