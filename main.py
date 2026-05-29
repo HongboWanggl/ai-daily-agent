@@ -20,6 +20,8 @@ import re
 import time
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
@@ -28,6 +30,22 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 import feedparser
 import requests
 import schedule
+
+# ---------- 线程安全的 HTTP Session ----------
+
+_thread_local = threading.local()
+
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0"
+)
+
+
+def _get_session() -> requests.Session:
+    if not hasattr(_thread_local, "session"):
+        _thread_local.session = requests.Session()
+        _thread_local.session.headers.update({"User-Agent": _UA})
+    return _thread_local.session
 
 
 # =========================
@@ -252,8 +270,10 @@ def call_llm(prompt: str, temperature: float = 0.4, max_tokens: int = 700) -> st
     }
 
     try:
+        session = _get_session()
+
         def _do_request() -> str:
-            resp = requests.post(url, headers=headers, json=payload, timeout=180)
+            resp = session.post(url, headers=headers, json=payload, timeout=180)
             resp.raise_for_status()
             data = resp.json()
             return data["choices"][0]["message"]["content"].strip()
@@ -341,58 +361,66 @@ def build_version_b(item: NewsItem) -> str:
     )
 
 
+def _fetch_single_source(source_name: str, feed_url: str, today: date) -> list[NewsItem]:
+    """抓取单个 RSS 源，返回今日且有效的条目。"""
+    items: list[NewsItem] = []
+    try:
+        def _do_fetch():
+            session = _get_session()
+            resp = session.get(feed_url, timeout=25)
+            resp.raise_for_status()
+            return feedparser.parse(resp.content)
+
+        feed = retry_call(_do_fetch, action_name=f"抓取RSS[{source_name}]", retries=3, delay_seconds=2.0)
+    except Exception as exc:
+        logging.error("抓取失败，跳过该源：%s，错误：%s", source_name, exc)
+        return items
+
+    for entry in getattr(feed, "entries", []):
+        title = clean_text(entry.get("title", ""))
+        summary = clean_text(entry.get("summary", "") or entry.get("description", ""))
+        link = entry.get("link", "").strip()
+        published_at = parse_entry_datetime(entry)
+
+        if not title or not link:
+            continue
+        if not is_today(published_at, today):
+            continue
+
+        items.append(NewsItem(
+            source=source_name,
+            title=title,
+            published_at=published_at,  # type: ignore[arg-type]
+            summary=summary,
+            link=link,
+        ))
+    return items
+
+
 def fetch_today_relevant_news() -> List[NewsItem]:
-    """抓取配置的 RSS 源，筛选今天且相关的条目。"""
+    """并行抓取所有 RSS 源，筛选今天且相关的条目。"""
     today = datetime.now().date()
     results: List[NewsItem] = []
 
-    for source_name, feed_url in RSS_SOURCES.items():
-        logging.info("正在抓取：%s -> %s", source_name, feed_url)
-        try:
-            def _fetch_feed():
-                # 使用 requests 拉取后再交给 feedparser，便于重试和控制超时
-                resp = requests.get(
-                    feed_url,
-                    timeout=25,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0"},
-                )
-                resp.raise_for_status()
-                return feedparser.parse(resp.content)
-
-            feed = retry_call(_fetch_feed, action_name=f"抓取RSS[{source_name}]", retries=3, delay_seconds=2.0)
-        except Exception as exc:
-            logging.error("抓取失败，跳过该源：%s，错误：%s", source_name, exc)
-            continue
-
-        entries = getattr(feed, "entries", [])
-
-        for entry in entries:
-            title = clean_text(entry.get("title", ""))
-            summary = clean_text(entry.get("summary", "") or entry.get("description", ""))
-            link = entry.get("link", "").strip()
-            published_at = parse_entry_datetime(entry)
-
-            if not title or not link:
+    with ThreadPoolExecutor(max_workers=len(RSS_SOURCES)) as executor:
+        futures = {
+            executor.submit(_fetch_single_source, name, url, today): name
+            for name, url in RSS_SOURCES.items()
+        }
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                items = future.result()
+            except Exception as exc:
+                logging.error("抓取异常 %s：%s", name, exc)
                 continue
-            if not is_today(published_at, today):
-                continue
+            results.extend(items)
+            logging.info("抓取完成：%s → %s 条", name, len(items))
 
-            results.append(
-                NewsItem(
-                    source=source_name,
-                    title=title,
-                    published_at=published_at,  # type: ignore[arg-type]
-                    summary=summary,
-                    link=link,
-                )
-            )
-
-    # 去重后再按发布时间排序
     before_dedup = len(results)
     results = deduplicate_items(results)
     logging.info("去重完成：%s -> %s", before_dedup, len(results))
 
-    # 按发布时间倒序，便于阅读
     results.sort(key=lambda x: x.published_at, reverse=True)
     results = results[:TOP_N]
     return results
@@ -457,6 +485,8 @@ class AIAgent:
         self.tools = ToolRegistry()
         self.news_items: list[NewsItem] = []
         self.messages: list[dict[str, Any]] = []
+        self.timing_events: list[dict[str, Any]] = []  # {label, duration_s, level}
+        self._timing_depth = 0
         self._register_tools()
 
     # ---------- 工具注册 ----------
@@ -508,7 +538,10 @@ class AIAgent:
     # ---------- 工具实现 ----------
 
     def _tool_fetch_news(self) -> str:
+        t0 = time.perf_counter()
         self.news_items = fetch_today_relevant_news()
+        elapsed = time.perf_counter() - t0
+        self.timing_events.append({"label": "RSS 抓取", "duration_s": round(elapsed, 2), "level": 0})
         if not self.news_items:
             return "今日未抓取到符合条件的AI资讯，可能暂无更新。"
         lines = [f"已抓取 {len(self.news_items)} 条今日AI资讯："]
@@ -540,7 +573,9 @@ class AIAgent:
 资讯列表：
 {json.dumps(payload, ensure_ascii=False)}"""
 
+        t0 = time.perf_counter()
         result = call_llm(prompt, temperature=0.2, max_tokens=1200)
+        self.timing_events.append({"label": "  LLM 价值评估", "duration_s": round(time.perf_counter() - t0, 2), "level": 1})
         evaluated = self._parse_eval_json(result)
 
         if not evaluated:
@@ -606,8 +641,11 @@ class AIAgent:
     def _tool_generate_article(self, index: int) -> str:
         if not self.news_items or index < 1 or index > len(self.news_items):
             return f"索引 {index} 无效，当前共 {len(self.news_items)} 条。"
+        t0 = time.perf_counter()
         item = self.news_items[index - 1]
         item.version_a = build_version_a(item)
+        elapsed = round(time.perf_counter() - t0, 2)
+        self.timing_events.append({"label": f"  A版文案 [{index}]", "duration_s": elapsed, "level": 1})
         if item.version_a == AD_REJECT_MARKER:
             return f"[{index}] 大模型判定为广告，已跳过：{item.title[:50]}"
         preview = item.version_a[:250].replace("\n", "\\n")
@@ -616,8 +654,11 @@ class AIAgent:
     def _tool_generate_video_prompt(self, index: int) -> str:
         if not self.news_items or index < 1 or index > len(self.news_items):
             return f"索引 {index} 无效，当前共 {len(self.news_items)} 条。"
+        t0 = time.perf_counter()
         item = self.news_items[index - 1]
         item.version_b = build_version_b(item)
+        elapsed = round(time.perf_counter() - t0, 2)
+        self.timing_events.append({"label": f"  B版提示词 [{index}]", "duration_s": elapsed, "level": 1})
         if item.version_b == AD_REJECT_MARKER:
             return f"[{index}] 大模型判定为广告，已跳过：{item.title[:50]}"
         preview = item.version_b[:250].replace("\n", "\\n")
@@ -651,7 +692,8 @@ class AIAgent:
         }
 
         def _do_request() -> dict[str, Any]:
-            resp = requests.post(url, headers=headers, json=payload, timeout=180)
+            session = _get_session()
+            resp = session.post(url, headers=headers, json=payload, timeout=180)
             resp.raise_for_status()
             return resp.json()
 
@@ -660,32 +702,38 @@ class AIAgent:
     # ---------- 主循环 ----------
 
     def run(self, task: str, max_steps: int = 10) -> str:
-        """Agent 自主推理循环。
-
-        1. 发送任务 + 工具定义给 LLM
-        2. 若 LLM 返回 tool_calls → 执行 → 把结果反馈给 LLM
-        3. 若 LLM 返回纯文本 → 任务结束
-        """
+        """Agent 自主推理循环。"""
         self.messages = [
             {"role": "system", "content": self._system_prompt()},
             {"role": "user", "content": task},
         ]
+        self.timing_events = []
+        total_t0 = time.perf_counter()
 
         for step in range(1, max_steps + 1):
+            step_t0 = time.perf_counter()
             logging.info("Agent 推理步骤 %s/%s", step, max_steps)
 
             try:
                 response = self._call_llm_with_tools()
             except Exception as exc:
                 logging.error("Agent LLM 调用失败：%s", exc)
+                total_elapsed = round(time.perf_counter() - total_t0, 2)
+                self._print_timing_report(total_elapsed)
                 return f"任务中断：LLM 调用失败 — {exc}"
 
+            step_elapsed = round(time.perf_counter() - step_t0, 2)
             choice = response["choices"][0]
             message = choice["message"]
             self.messages.append(message)
 
             tool_calls = message.get("tool_calls", [])
             if tool_calls:
+                tool_names = ", ".join(tc["function"]["name"] for tc in tool_calls)
+                self.timing_events.append({"label": f"Agent 编排 [步骤{step}] → {tool_names}", "duration_s": step_elapsed, "level": 0})
+
+                # 并行执行同一步骤中的所有工具调用
+                tasks: list[tuple[Any, str, dict[str, Any]]] = []
                 for tc in tool_calls:
                     tool_name = tc["function"]["name"]
                     try:
@@ -693,10 +741,25 @@ class AIAgent:
                     except (json.JSONDecodeError, KeyError):
                         args = {}
                     logging.info("  → 调用工具：%s(%s)", tool_name, args)
+                    tasks.append((tc, tool_name, args))
 
-                    result = self.tools.execute(tool_name, args)
+                tool_results: dict[str, str] = {}
+                with ThreadPoolExecutor(max_workers=min(len(tasks), 8)) as executor:
+                    future_map = {
+                        executor.submit(self.tools.execute, tool_name, args): tc["id"]
+                        for tc, tool_name, args in tasks
+                    }
+                    for future in as_completed(future_map):
+                        tc_id = future_map[future]
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = f"工具执行异常：{exc}"
+                        tool_results[tc_id] = result
+
+                for tc, tool_name, args in tasks:
+                    result = tool_results[tc["id"]]
                     logging.info("  ← 工具结果：%.200s", result)
-
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": tc["id"],
@@ -704,11 +767,31 @@ class AIAgent:
                     })
             else:
                 content = message.get("content", "")
+                self.timing_events.append({"label": f"Agent 编排 [步骤{step}] → 完成", "duration_s": step_elapsed, "level": 0})
                 logging.info("Agent 任务完成（%s 步）", step)
+                total_elapsed = round(time.perf_counter() - total_t0, 2)
+                self._print_timing_report(total_elapsed)
                 return content
 
+        total_elapsed = round(time.perf_counter() - total_t0, 2)
+        self._print_timing_report(total_elapsed)
         logging.warning("Agent 达到最大步数限制 %s", max_steps)
         return "达到最大步数限制，任务可能未完成。可尝试减少 TOP_N 或增加 max_steps。"
+
+    def _print_timing_report(self, total_s: float) -> None:
+        """打印格式化的耗时报告。"""
+        if not self.timing_events:
+            return
+        lines = ["", "=" * 50, "  耗时统计", "=" * 50]
+        for ev in self.timing_events:
+            prefix = ev["label"]
+            dur = ev["duration_s"]
+            bar = "█" * max(1, int(dur * 5))
+            lines.append(f"  {prefix:<38} {dur:>6.1f}s  {bar}")
+        lines.append(f"  {'─' * 48}")
+        lines.append(f"  {'总计':<38} {total_s:>6.1f}s")
+        lines.append("=" * 50)
+        logging.info("\n".join(lines))
 
     def _system_prompt(self) -> str:
         return f"""你是 AI 每日资讯处理助手（Agent），可调用工具自主完成任务。
@@ -716,11 +799,12 @@ class AIAgent:
 建议流程：
 1. fetch_today_news → 获取今日资讯
 2. evaluate_news_items → 评估价值、过滤广告和低质内容
-3. 对每条保留条目，调用 generate_article + generate_video_prompt
+3. 在同一次响应中批量调用 generate_article + generate_video_prompt（可并行执行，提高效率）
 4. save_daily_report → 保存
 
 自主决策原则：
 - 优先处理新闻价值最高的条目（控制在 TOP_N={TOP_N} 条以内）
+- 生成内容时，将多个 generate_article/generate_video_prompt 放在同一轮 tool_calls 中，系统会自动并行执行
 - 若生成内容质量不佳，可重新调用生成工具覆写
 - 低分条目（<4）和不相关条目直接跳过
 - 广告/营销内容绝不处理
@@ -735,12 +819,14 @@ class AIAgent:
 def job() -> None:
     """每日任务：启动 Agent 自主完成日报生成。"""
     logging.info("%s 开始执行每日任务 %s", "=" * 30, "=" * 30)
+    t0 = time.perf_counter()
     agent = AIAgent()
     result = agent.run(
         "请生成今日 AI 资讯日报，包含公众号文案（版本A）和短视频提示词（版本B）两个版本。"
     )
+    total_s = round(time.perf_counter() - t0, 2)
     logging.info("Agent 返回：%s", (result or "(无文本输出)")[:500])
-    logging.info("%s 任务执行完成 %s", "=" * 30, "=" * 30)
+    logging.info("任务总耗时：%.1fs  |  %s 任务执行完成 %s", total_s, "=" * 30, "=" * 30)
 
 
 def main() -> None:
